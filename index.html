@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>회의 녹음</title>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #15171a; --sub: #6b7280; --line: #e5e7eb;
+    --btn: #15171a; --btn-fg: #ffffff; --rec: #d92d20; --ok: #067647; --warn-bg: #fff4e5; --warn-fg: #8a4b00;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #101114; --fg: #f3f4f6; --sub: #9ca3af; --line: #2a2d33;
+      --btn: #f3f4f6; --btn-fg: #101114; --rec: #f04438; --ok: #4ade80; --warn-bg: #3a2a10; --warn-fg: #fbbf6a;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--fg);
+    font-family: Pretendard, -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; }
+  main { max-width: 440px; margin: 0 auto; padding: 48px 20px 40px; min-height: 100vh; display: flex; flex-direction: column; }
+  h1 { font-size: 20px; font-weight: 700; margin: 0; }
+  .sub { color: var(--sub); font-size: 14px; margin: 6px 0 0; }
+  .timer { font-size: 64px; font-weight: 600; letter-spacing: 0; margin: 56px 0 28px; text-align: center; font-variant-numeric: tabular-nums; }
+  button.main { width: 100%; height: 88px; font-size: 22px; font-weight: 700; border: 0; border-radius: 20px;
+    background: var(--btn); color: var(--btn-fg); cursor: pointer; font-family: inherit; }
+  button.main.rec { background: var(--rec); color: #fff; }
+  button.main:disabled { opacity: .5; cursor: default; }
+  button.ghost { margin-top: 12px; width: 100%; height: 48px; font-size: 15px; font-weight: 600; background: transparent;
+    color: var(--fg); border: 1px solid var(--line); border-radius: 12px; cursor: pointer; font-family: inherit; }
+  .status { margin: 20px 0 0; font-size: 15px; line-height: 1.5; text-align: center; }
+  .status.ok { color: var(--ok); font-weight: 600; }
+  .warn { margin: 16px 0 0; padding: 12px 14px; font-size: 14px; line-height: 1.5; border-radius: 10px;
+    background: var(--warn-bg); color: var(--warn-fg); }
+  .note { margin-top: auto; padding-top: 32px; color: var(--sub); font-size: 13px; line-height: 1.6; }
+  .test { margin-top: 10px; font-size: 13px; color: var(--warn-fg); }
+  ul.teams { list-style: none; padding: 0; margin: 28px 0 0; }
+  ul.teams li { margin: 0 0 10px; }
+  ul.teams a { display: block; padding: 18px 16px; border: 1px solid var(--line); border-radius: 12px; font-size: 17px;
+    font-weight: 600; color: var(--fg); text-decoration: none; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main id="app"></main>
+<script>
+(function () {
+  // 배포 때 Apps Script 웹앱 exec URL 로 바꾼다.
+  var API_URL = 'https://script.google.com/macros/s/AKfycbz2Dvz3GejFBMkQG066LVMkgz8wAd6emMHZfbTH9iH0pudoXez1wW4Ucge-wKPXe1G0/exec';
+
+  var TEAMS = { '주간': '주간회의', '모션': '모션', '개발': '개발', '영업': '영업', '마케팅': '마케팅' };
+  var PART_MS = 60000;      // 조각 업로드 주기
+  var SLICE_MS = 5000;      // MediaRecorder 데이터 수집 주기
+  var TRIES = 3;            // 한 번 보낼 때 시도 횟수
+  var REQ_TIMEOUT = 60000;  // 요청 1건 제한 시간
+  var RETRY_IDLE_MS = 15000; // 3회 다 실패하면 이만큼 뒤에 큐를 다시 보낸다
+  var app = document.getElementById('app');
+
+  function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+
+  // ---- 링크 검사: team, k 가 있어야 한다
+  var qs = new URLSearchParams(location.search);
+  var TEAM = String(qs.get('team') || '').trim();
+  var KEY = String(qs.get('k') || '').trim();
+  var TEST = qs.get('test') === '1';
+  var LABEL = Object.prototype.hasOwnProperty.call(TEAMS, TEAM) ? TEAMS[TEAM] : '';
+
+  if (!LABEL || !KEY) {
+    app.innerHTML = '<h1>회의 녹음</h1><p class="sub">링크가 올바르지 않아요. 안내받은 링크를 그대로 다시 열어 주세요.</p>';
+    return;
+  }
+  if (API_URL === 'REPLACE_' + 'WITH_EXEC_URL') {
+    app.innerHTML = '<h1>회의 녹음</h1><p class="sub">아직 서버 주소가 설정되지 않았어요. 관리자에게 알려 주세요.</p>';
+    return;
+  }
+
+  app.innerHTML =
+    '<h1>' + esc(LABEL) + ' 회의 녹음</h1>' +
+    '<p class="sub" id="sub">버튼을 누르면 바로 녹음이 시작돼요.</p>' +
+    (TEST ? '<p class="test">테스트 모드: 결과는 팀 채널이 아니라 린 DM으로만 가요.</p>' : '') +
+    '<div class="timer" id="timer">00:00</div>' +
+    '<button class="main" id="btn">녹음 시작</button>' +
+    '<button class="ghost" id="again" hidden>새로 녹음하기</button>' +
+    '<p class="status" id="status" aria-live="polite"></p>' +
+    '<p class="warn" id="warn" hidden></p>' +
+    '<p class="note">녹음하는 동안 화면을 켜 두세요. 화면이 꺼지거나 다른 앱으로 넘어가면 녹음이 멈출 수 있어요. 녹음은 1분마다 자동으로 저장되고, 끝나면 \'녹음 종료\'를 눌러 주세요.</p>';
+
+  var $ = function (id) { return document.getElementById(id); };
+  var S = {
+    state: 'idle',        // idle | starting | recording | stopping | done
+    stream: null, rec: null, chunks: [], partNo: 0, queue: [], pumping: false, retryTimer: null,
+    base: '', mime: '', ext: '', t0: 0, startedAt: '', timerId: null, partTimer: null, wake: null,
+    uploaded: 0, upWarn: false, stopRequested: false, interrupted: false
+  };
+
+  function setStatus(msg, ok) { var s = $('status'); s.textContent = msg || ''; s.className = 'status' + (ok ? ' ok' : ''); }
+  function setWarn(msg) { var w = $('warn'); if (msg) { w.textContent = msg; w.hidden = false; } else { w.hidden = true; } }
+  function fmt(sec) { sec = Math.max(0, Math.floor(sec)); var h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+    var mm = ('0' + m).slice(-2), ss = ('0' + s).slice(-2); return h ? h + ':' + mm + ':' + ss : mm + ':' + ss; }
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+  // ---- 서버 호출 (text/plain 단순 요청: Content-Type 지정 없음, 리다이렉트 기본 따라감)
+  function post(payload) {
+    var ctrl = window.AbortController ? new AbortController() : null;
+    var tm = ctrl ? setTimeout(function () { ctrl.abort(); }, REQ_TIMEOUT) : null;
+    var body = JSON.stringify(Object.assign({ team: TEAM, key: KEY }, payload));
+    var opt = { method: 'POST', body: body };
+    if (ctrl) opt.signal = ctrl.signal;
+    return fetch(API_URL, opt)
+      .then(function (r) { return r.text(); })
+      .then(function (t) {
+        if (tm) clearTimeout(tm);
+        var j;
+        try { j = JSON.parse(t); } catch (e) { throw new Error('서버 응답 오류'); }
+        if (!j || !j.ok) {
+          var err = new Error((j && j.error) || '서버 오류');
+          err.fatal = !!(j && j.error === 'unauthorized');
+          throw err;
+        }
+        return j;
+      }, function (e) {
+        if (tm) clearTimeout(tm);
+        throw new Error(e && e.name === 'AbortError' ? '응답 시간 초과' : '네트워크 오류');
+      });
+  }
+
+  // 최대 TRIES 회, 1.5초 / 3초 백오프. 키 오류(unauthorized)는 재시도하지 않는다.
+  function withRetry(fn) {
+    var n = 0;
+    return new Promise(function (resolve, reject) {
+      (function attempt() {
+        fn().then(resolve, function (e) {
+          n += 1;
+          if (e && e.fatal) return reject(e);
+          if (n >= TRIES) return reject(e);
+          setTimeout(attempt, 1500 * Math.pow(2, n - 1));
+        });
+      })();
+    });
+  }
+
+  function pickMime() {
+    var ios = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    var c = ios
+      ? ['audio/mp4', 'audio/mp4;codecs=mp4a.40.2', 'audio/webm;codecs=opus', 'audio/webm']
+      : ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4;codecs=mp4a.40.2', 'audio/mp4', 'audio/ogg;codecs=opus'];
+    for (var i = 0; i < c.length; i++) { if (window.MediaRecorder && MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(c[i])) return c[i]; }
+    return '';
+  }
+  function extOf(mime) { return /mp4/.test(mime) ? 'mp4' : /ogg/.test(mime) ? 'ogg' : 'webm'; }
+
+  // ---- 화면 꺼짐 방지
+  function takeWake() {
+    if (!('wakeLock' in navigator)) { setWarn('이 브라우저는 화면 꺼짐 방지를 지원하지 않아요. 화면을 직접 켜 두세요.'); return; }
+    navigator.wakeLock.request('screen').then(function (l) { S.wake = l; setWarn(''); })
+      .catch(function () { setWarn('화면 꺼짐 방지를 켜지 못했어요. 화면을 직접 켜 두세요.'); });
+  }
+  function dropWake() { try { if (S.wake) S.wake.release(); } catch (e) {} S.wake = null; }
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible' && S.state === 'recording' && !S.wake) takeWake();
+  });
+
+  // ---- 업로드 큐 (실패한 조각은 메모리에 남아 있다가 다음 pump 때 다시 간다)
+  function blobToB64(blob) {
+    return new Promise(function (resolve, reject) {
+      var r = new FileReader();
+      r.onload = function () { var s = String(r.result); resolve(s.slice(s.indexOf(',') + 1)); };
+      r.onerror = function () { reject(r.error); };
+      r.readAsDataURL(blob);
+    });
+  }
+  function enqueue(blob) {
+    if (!blob || !blob.size) return;
+    S.partNo += 1;
+    S.queue.push({ n: S.partNo, blob: blob, b64: null });
+    pump();
+  }
+  function scheduleRetry() {
+    if (S.retryTimer) return;
+    S.retryTimer = setTimeout(function () { S.retryTimer = null; pump(); }, RETRY_IDLE_MS);
+  }
+  function pump() {
+    if (S.pumping || !S.queue.length) return;
+    S.pumping = true;
+    var it = S.queue[0];
+    (it.b64 ? Promise.resolve(it.b64) : blobToB64(it.blob).then(function (b) { it.b64 = b; return b; }))
+      .then(function (b64) {
+        return withRetry(function () {
+          return post({ action: 'part', base: S.base, n: it.n, ext: S.ext, b64: b64, size: it.blob.size });
+        });
+      })
+      .then(function () {
+        S.queue.shift(); S.uploaded += 1; S.pumping = false; it.b64 = null;
+        if (S.state === 'recording') { setStatus('녹음 중, ' + S.uploaded + '분 구간 저장됨'); }
+        if (S.upWarn) { S.upWarn = false; setWarn(''); }
+        pump();
+      })
+      .catch(function (e) {
+        S.pumping = false; S.upWarn = true;
+        setWarn(e && e.fatal
+          ? '링크가 올바르지 않아 저장하지 못했어요. 이 화면은 닫지 말고 관리자에게 알려 주세요.'
+          : '저장이 안 되고 있어요(' + (e && e.message ? e.message : '네트워크') + '). 인터넷 연결을 확인해 주세요. 다시 시도하는 중입니다. 이 화면은 닫지 마세요.');
+        scheduleRetry();
+      });
+  }
+  window.addEventListener('online', function () { pump(); });
+  window.addEventListener('beforeunload', function (ev) {
+    if (S.state === 'recording' || S.state === 'stopping' || S.queue.length) { ev.preventDefault(); ev.returnValue = ''; }
+  });
+  function waitDrain() {
+    return new Promise(function (resolve) {
+      (function tick() {
+        if (!S.queue.length && !S.pumping) return resolve();
+        setStatus('저장하는 중입니다. 남은 조각 ' + S.queue.length + '개. 화면을 닫지 마세요.');
+        setTimeout(tick, 600);
+      })();
+    });
+  }
+
+  // ---- 녹음
+  function cutPart() {
+    if (!S.chunks.length) return;
+    var blob = new Blob(S.chunks, { type: S.mime });
+    S.chunks = [];
+    enqueue(blob);
+  }
+
+  function startRecording() {
+    if (S.state !== 'idle') return;
+    if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia) || !window.MediaRecorder) {
+      setStatus('이 브라우저는 녹음을 지원하지 않아요. 최신 Safari나 Chrome으로 열어 주세요.'); return;
+    }
+    S.mime = pickMime();
+    if (!S.mime) { setStatus('이 브라우저에서 쓸 수 있는 녹음 형식이 없어요. 최신 Safari나 Chrome으로 열어 주세요.'); return; }
+    S.ext = extOf(S.mime);
+    S.state = 'starting'; $('btn').disabled = true; setStatus('마이크를 여는 중...'); setWarn('');
+    navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: true } })
+      .catch(function (e) {
+        throw Object.assign(new Error('mic'), { kind: (e && e.name) || 'Error' });
+      })
+      .then(function (stream) {
+        S.stream = stream;
+        setStatus('서버에 연결하는 중...');
+        return withRetry(function () { return post({ action: 'begin', test: TEST }); })
+          .then(function (r) { S.base = r.base; S.startedAt = new Date().toISOString(); });
+      })
+      .then(function () {
+        S.chunks = []; S.partNo = 0; S.uploaded = 0; S.queue = []; S.stopRequested = false; S.interrupted = false;
+        var rec = new MediaRecorder(S.stream, { mimeType: S.mime, audioBitsPerSecond: 32000 });
+        S.rec = rec;
+        rec.ondataavailable = function (e) { if (e.data && e.data.size) { S.chunks.push(e.data); } };
+        rec.onerror = function () { stopRecording(true); };
+        rec.onstop = onRecStop;
+        S.stream.getAudioTracks().forEach(function (t) { t.onended = function () { if (S.state === 'recording') stopRecording(true); }; });
+        rec.start(SLICE_MS);
+        S.t0 = Date.now(); S.state = 'recording';
+        S.timerId = setInterval(function () { $('timer').textContent = fmt((Date.now() - S.t0) / 1000); }, 500);
+        S.partTimer = setInterval(cutPart, PART_MS);
+        takeWake();
+        var b = $('btn'); b.disabled = false; b.textContent = '녹음 종료'; b.className = 'main rec';
+        $('sub').textContent = '녹음 중입니다.';
+        setStatus('녹음 중');
+      })
+      .catch(function (e) {
+        if (S.stream) { S.stream.getTracks().forEach(function (t) { t.stop(); }); S.stream = null; }
+        S.state = 'idle'; $('btn').disabled = false;
+        if (e && e.message === 'mic') {
+          setStatus(e.kind === 'NotAllowedError' || e.kind === 'SecurityError'
+            ? '마이크 권한이 필요해요. 브라우저 주소창 옆 설정에서 마이크를 허용한 뒤 다시 눌러 주세요.'
+            : e.kind === 'NotFoundError' ? '마이크를 찾지 못했어요. 기기에 마이크가 연결돼 있는지 확인해 주세요.' : '마이크를 열지 못했어요(' + e.kind + '). 다시 눌러 주세요.');
+        } else if (e && e.fatal) {
+          setStatus('링크가 올바르지 않아요. 안내받은 링크를 그대로 다시 열어 주세요.');
+        } else {
+          setStatus('서버에 연결하지 못했어요. 인터넷 연결을 확인한 뒤 다시 눌러 주세요.');
+        }
+      });
+  }
+
+  function stopRecording(interrupted) {
+    if (S.state !== 'recording') return;
+    S.state = 'stopping'; S.stopRequested = true; S.interrupted = !!interrupted;
+    clearInterval(S.partTimer); clearInterval(S.timerId);
+    $('timer').textContent = fmt((Date.now() - S.t0) / 1000);
+    $('btn').disabled = true;
+    setStatus(interrupted ? '녹음이 중간에 멈췄어요. 여기까지 저장하는 중입니다.' : '마무리하는 중입니다...');
+    try { if (S.rec && S.rec.state !== 'inactive') S.rec.stop(); else onRecStop(); } catch (e) { onRecStop(); }
+  }
+
+  var stopHandled = false;
+  function onRecStop() {
+    if (stopHandled) return; stopHandled = true;
+    if (S.stream) { S.stream.getTracks().forEach(function (t) { t.stop(); }); S.stream = null; }
+    dropWake();
+    cutPart();
+    var duration = (Date.now() - S.t0) / 1000;
+    var parts = S.partNo;
+    waitDrain().then(function () {
+      return retryForever(function () {
+        return post({ action: 'finish', base: S.base, meta: { parts: parts, ext: S.ext, mime: S.mime, startedAt: S.startedAt, durationSec: Math.round(duration), interrupted: S.interrupted, ua: navigator.userAgent } });
+      });
+    }).then(function () {
+      S.state = 'done'; setWarn('');
+      $('sub').textContent = '';
+      var b = $('btn'); b.hidden = true; $('again').hidden = false;
+      setStatus(parts ? '저장 완료 (' + fmt(duration) + '). 이 창은 닫아도 돼요. 몇 분 뒤 회의록이 올라와요.' : '녹음된 내용이 없어요.', !!parts);
+    });
+  }
+
+  // 종료 마커는 성공할 때까지 계속 시도한다(3회씩, 실패하면 15초 쉬고 다시).
+  function retryForever(fn) {
+    return new Promise(function (resolve) {
+      (function round() {
+        withRetry(fn).then(resolve, function () {
+          setWarn('종료 처리가 안 되고 있어요. 인터넷 연결을 확인해 주세요. 다시 시도하는 중입니다. 이 화면은 닫지 마세요.');
+          sleep(RETRY_IDLE_MS).then(round);
+        });
+      })();
+    });
+  }
+
+  $('btn').addEventListener('click', function () {
+    if (S.state === 'idle') startRecording();
+    else if (S.state === 'recording') stopRecording(false);
+  });
+  $('again').addEventListener('click', function () { location.reload(); });
+  window.__wr = S; // 디버그용
+})();
+</script>
+</body>
+</html>
