@@ -51,7 +51,7 @@
   var API_URL = 'https://script.google.com/macros/s/AKfycbz2Dvz3GejFBMkQG066LVMkgz8wAd6emMHZfbTH9iH0pudoXez1wW4Ucge-wKPXe1G0/exec';
 
   var TEAMS = { '주간': '주간회의', '모션': '모션', '개발': '개발', '영업': '영업', '마케팅': '마케팅' };
-  var PART_MS = 60000;      // 조각 업로드 주기
+  var PART_MS = 20000;      // 조각 업로드 주기
   var SLICE_MS = 5000;      // MediaRecorder 데이터 수집 주기
   var TRIES = 3;            // 한 번 보낼 때 시도 횟수
   var REQ_TIMEOUT = 60000;  // 요청 1건 제한 시간
@@ -85,14 +85,16 @@
     '<button class="ghost" id="again" hidden>새로 녹음하기</button>' +
     '<p class="status" id="status" aria-live="polite"></p>' +
     '<p class="warn" id="warn" hidden></p>' +
-    '<p class="note">녹음하는 동안 화면을 켜 두세요. 화면이 꺼지거나 다른 앱으로 넘어가면 녹음이 멈출 수 있어요. 녹음은 1분마다 자동으로 저장되고, 끝나면 \'녹음 종료\'를 눌러 주세요.</p>';
+    '<p class="warn" id="recover" hidden></p>' +
+    '<p class="note">녹음하는 동안 화면을 켜 두세요. 화면이 꺼지거나 다른 앱으로 넘어가면 녹음이 멈출 수 있어요. 녹음은 5초마다 이 기기에 저장되고 20초마다 서버로 올라가요. 폰이나 컴퓨터가 꺼져도 다시 이 링크를 열면 남은 부분을 이어서 저장해요. 끝나면 \'녹음 종료\'를 눌러 주세요.</p>';
 
   var $ = function (id) { return document.getElementById(id); };
   var S = {
     state: 'idle',        // idle | starting | recording | stopping | done
     stream: null, rec: null, chunks: [], partNo: 0, queue: [], pumping: false, retryTimer: null,
     base: '', mime: '', ext: '', t0: 0, startedAt: '', timerId: null, partTimer: null, wake: null,
-    uploaded: 0, upWarn: false, stopRequested: false, interrupted: false
+    uploaded: 0, upWarn: false, stopRequested: false, interrupted: false,
+    seq: 0, flushPending: false, sess: null
   };
 
   function setStatus(msg, ok) { var s = $('status'); s.textContent = msg || ''; s.className = 'status' + (ok ? ' ok' : ''); }
@@ -102,11 +104,12 @@
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 
   // ---- 서버 호출 (text/plain 단순 요청: Content-Type 지정 없음, 리다이렉트 기본 따라감)
-  function post(payload) {
+  function post(payload, keepalive) {
     var ctrl = window.AbortController ? new AbortController() : null;
     var tm = ctrl ? setTimeout(function () { ctrl.abort(); }, REQ_TIMEOUT) : null;
     var body = JSON.stringify(Object.assign({ team: TEAM, key: KEY }, payload));
     var opt = { method: 'POST', body: body };
+    if (keepalive) opt.keepalive = true; // 탭이 닫히는 중에도 요청이 끝까지 가도록(본문 64KB 이하만)
     if (ctrl) opt.signal = ctrl.signal;
     return fetch(API_URL, opt)
       .then(function (r) { return r.text(); })
@@ -162,7 +165,79 @@
     if (document.visibilityState === 'visible' && S.state === 'recording' && !S.wake) takeWake();
   });
 
-  // ---- 업로드 큐 (실패한 조각은 메모리에 남아 있다가 다음 pump 때 다시 간다)
+  // ---- 기기 저장소(IndexedDB): 5초 조각을 받는 즉시 저장하고, 서버 업로드가 확인된 뒤에만 지운다.
+  // slices: (base, 조각번호 n, 순번 seq) -> blob / sessions: base -> 세션 정보. 저장소를 못 쓰는 환경이면 조용히 건너뛴다.
+  var dbReady = null;
+  function idbOpen() {
+    if (dbReady) return dbReady;
+    dbReady = new Promise(function (resolve) {
+      try {
+        if (!window.indexedDB) return resolve(null);
+        var rq = indexedDB.open('wr2', 1);
+        rq.onupgradeneeded = function () {
+          var d = rq.result;
+          d.createObjectStore('slices', { keyPath: ['base', 'n', 'seq'] });
+          d.createObjectStore('sessions', { keyPath: 'base' });
+        };
+        rq.onsuccess = function () { resolve(rq.result); };
+        rq.onerror = function () { resolve(null); };
+        rq.onblocked = function () { resolve(null); };
+      } catch (e) { resolve(null); }
+    });
+    return dbReady;
+  }
+  // fn(tx) 가 돌려준 요청의 결과를 트랜잭션이 끝난 뒤 돌려준다. 실패하면 undefined.
+  function idbRun(stores, mode, fn) {
+    return idbOpen().then(function (db) {
+      if (!db) return undefined;
+      return new Promise(function (resolve) {
+        try {
+          var tx = db.transaction(stores, mode), rq = fn(tx);
+          tx.oncomplete = function () { resolve(rq && 'result' in rq ? rq.result : undefined); };
+          tx.onabort = tx.onerror = function () { resolve(undefined); };
+        } catch (e) { resolve(undefined); }
+      });
+    });
+  }
+  function idbPutSlice(sess, n, seq, blob) {
+    return idbRun(['slices', 'sessions'], 'readwrite', function (tx) {
+      tx.objectStore('slices').put({ base: sess.base, n: n, seq: seq, blob: blob });
+      return tx.objectStore('sessions').put(sess);
+    });
+  }
+  function idbPutSession(sess) { return idbRun(['sessions'], 'readwrite', function (tx) { return tx.objectStore('sessions').put(sess); }); }
+  function idbGetSession(base) { return idbRun(['sessions'], 'readonly', function (tx) { return tx.objectStore('sessions').get(base); }); }
+  function idbAllSessions() { return idbRun(['sessions'], 'readonly', function (tx) { return tx.objectStore('sessions').getAll(); }); }
+  function idbSlices(base) {
+    return idbRun(['slices'], 'readonly', function (tx) {
+      return tx.objectStore('slices').getAll(IDBKeyRange.bound([base, 0, 0], [base, Infinity, Infinity]));
+    });
+  }
+  function idbDelPart(base, n) {
+    return idbRun(['slices'], 'readwrite', function (tx) {
+      return tx.objectStore('slices').delete(IDBKeyRange.bound([base, n, 0], [base, n, Infinity]));
+    });
+  }
+  function idbDelSession(base) {
+    return idbRun(['slices', 'sessions'], 'readwrite', function (tx) {
+      tx.objectStore('slices').delete(IDBKeyRange.bound([base, 0, 0], [base, Infinity, Infinity]));
+      return tx.objectStore('sessions').delete(base);
+    });
+  }
+  // 녹음 중인 탭이 세션 락을 쥐고 있다가, 탭이 죽거나 닫히면 자동으로 풀린다. 복구는 락이 풀린 세션만 건드린다.
+  var HAS_LOCKS = !!(navigator.locks && navigator.locks.request);
+  function holdLock(base) {
+    if (!HAS_LOCKS) return Promise.resolve();
+    return new Promise(function (resolve) {
+      try { navigator.locks.request('wr-' + base, function () { resolve(); return new Promise(function () {}); }); } catch (e) { resolve(); }
+    });
+  }
+  function withFreeSession(base, fn) {
+    if (!HAS_LOCKS) return fn();
+    return navigator.locks.request('wr-' + base, { ifAvailable: true }, function (lock) { return lock ? fn() : undefined; });
+  }
+
+  // ---- 업로드 큐 (실패한 조각은 메모리와 기기 저장소에 남아 있다가 다음 pump 때 다시 간다)
   function blobToB64(blob) {
     return new Promise(function (resolve, reject) {
       var r = new FileReader();
@@ -171,10 +246,11 @@
       r.readAsDataURL(blob);
     });
   }
-  function enqueue(blob) {
+  function enqueue(blob, ka) {
     if (!blob || !blob.size) return;
     S.partNo += 1;
-    S.queue.push({ n: S.partNo, blob: blob, b64: null });
+    S.queue.push({ base: S.base, ext: S.ext, n: S.partNo, blob: blob, b64: null, ka: !!ka });
+    S.seq = 0;
     pump();
   }
   function scheduleRetry() {
@@ -188,12 +264,13 @@
     (it.b64 ? Promise.resolve(it.b64) : blobToB64(it.blob).then(function (b) { it.b64 = b; return b; }))
       .then(function (b64) {
         return withRetry(function () {
-          return post({ action: 'part', base: S.base, n: it.n, ext: S.ext, b64: b64, size: it.blob.size });
+          return post({ action: 'part', base: it.base, n: it.n, ext: it.ext, b64: b64, size: it.blob.size }, it.ka && b64.length < 60000);
         });
       })
+      .then(function () { return idbDelPart(it.base, it.n); }) // 서버 저장이 확인된 뒤에만 기기 쪽 사본을 지운다
       .then(function () {
         S.queue.shift(); S.uploaded += 1; S.pumping = false; it.b64 = null;
-        if (S.state === 'recording') { setStatus('녹음 중, ' + S.uploaded + '분 구간 저장됨'); }
+        if (S.state === 'recording') { setStatus('녹음 중, ' + fmt(S.uploaded * PART_MS / 1000) + ' 분량 서버에 저장됨'); }
         if (S.upWarn) { S.upWarn = false; setWarn(''); }
         pump();
       })
@@ -220,12 +297,35 @@
   }
 
   // ---- 녹음
-  function cutPart() {
+  function cutPart(ka) {
     if (!S.chunks.length) return;
     var blob = new Blob(S.chunks, { type: S.mime });
     S.chunks = [];
-    enqueue(blob);
+    enqueue(blob, ka === true);
   }
+
+  // 5초 조각 하나를 받았을 때: 바로 기기에 저장한 뒤 20초 묶음에 합친다.
+  function onSlice(data) {
+    if (!data || !data.size) return;
+    S.chunks.push(data);
+    if (S.sess) {
+      var n = S.partNo + 1, sq = S.seq++;
+      S.sess.maxPart = Math.max(S.sess.maxPart || 0, n);
+      S.sess.recSec = Math.round((Date.now() - S.t0) / 1000);
+      S.sess.at = Date.now();
+      idbPutSlice(S.sess, n, sq, data);
+    }
+    if (S.flushPending || stopHandled) { S.flushPending = false; cutPart(true); }
+  }
+
+  // 화면이 꺼지거나 탭이 닫히려 할 때: 지금까지 받은 것을 바로 한 묶음으로 올린다(못 올려도 기기에 남아 다음에 열 때 올라간다).
+  function flushNow() {
+    if (S.state !== 'recording') return;
+    cutPart(true);
+    try { if (S.rec && S.rec.state === 'recording') { S.flushPending = true; S.rec.requestData(); } } catch (e) { S.flushPending = false; }
+  }
+  document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'hidden') flushNow(); });
+  window.addEventListener('pagehide', flushNow);
 
   function startRecording() {
     if (S.state !== 'idle') return;
@@ -247,10 +347,14 @@
           .then(function (r) { S.base = r.base; S.startedAt = new Date().toISOString(); });
       })
       .then(function () {
-        S.chunks = []; S.partNo = 0; S.uploaded = 0; S.queue = []; S.stopRequested = false; S.interrupted = false;
+        S.chunks = []; S.partNo = 0; S.seq = 0; S.uploaded = 0; S.queue = []; S.stopRequested = false; S.interrupted = false; S.flushPending = false;
+        stopHandled = false;
+        S.sess = { base: S.base, team: TEAM, ext: S.ext, mime: S.mime, startedAt: S.startedAt, maxPart: 0, recSec: 0,
+                   ended: false, durationSec: 0, interrupted: false, finishSent: false, at: Date.now() };
+        holdLock(S.base).then(function () { return idbPutSession(S.sess); });
         var rec = new MediaRecorder(S.stream, { mimeType: S.mime, audioBitsPerSecond: 32000 });
         S.rec = rec;
-        rec.ondataavailable = function (e) { if (e.data && e.data.size) { S.chunks.push(e.data); } };
+        rec.ondataavailable = function (e) { onSlice(e.data); };
         rec.onerror = function () { stopRecording(true); };
         rec.onstop = onRecStop;
         S.stream.getAudioTracks().forEach(function (t) { t.onended = function () { if (S.state === 'recording') stopRecording(true); }; });
@@ -293,18 +397,27 @@
     if (stopHandled) return; stopHandled = true;
     if (S.stream) { S.stream.getTracks().forEach(function (t) { t.stop(); }); S.stream = null; }
     dropWake();
-    cutPart();
-    var duration = (Date.now() - S.t0) / 1000;
-    var parts = S.partNo;
-    waitDrain().then(function () {
-      return retryForever(function () {
-        return post({ action: 'finish', base: S.base, meta: { parts: parts, ext: S.ext, mime: S.mime, startedAt: S.startedAt, durationSec: Math.round(duration), interrupted: S.interrupted, ua: navigator.userAgent } });
+    // 일부 브라우저는 마지막 조각을 stop 뒤에 늦게 준다. 잠깐 기다렸다가 묶는다(그 뒤에 와도 onSlice 가 따로 올린다).
+    sleep(500).then(function () {
+      cutPart();
+      var duration = (Date.now() - S.t0) / 1000;
+      if (S.sess) {
+        S.sess.ended = true; S.sess.durationSec = Math.round(duration); S.sess.interrupted = !!S.interrupted; S.sess.at = Date.now();
+        idbPutSession(S.sess);
+      }
+      return waitDrain().then(function () {
+        return retryForever(function () {
+          // 조각 수는 보내는 시점의 값(마지막 조각이 늦게 와서 늘었을 수 있다)
+          return post({ action: 'finish', base: S.base, meta: { parts: S.partNo, ext: S.ext, mime: S.mime, startedAt: S.startedAt, durationSec: Math.round(duration), interrupted: S.interrupted, ua: navigator.userAgent } });
+        });
+      }).then(function () {
+        var parts = S.partNo;
+        S.state = 'done'; setWarn('');
+        if (S.sess) { S.sess.finishSent = true; idbDelSession(S.sess.base); }
+        $('sub').textContent = '';
+        var b = $('btn'); b.hidden = true; $('again').hidden = false;
+        setStatus(parts ? '저장 완료 (' + fmt(duration) + '). 이 창은 닫아도 돼요. 몇 분 뒤 회의록이 올라와요.' : '녹음된 내용이 없어요.', !!parts);
       });
-    }).then(function () {
-      S.state = 'done'; setWarn('');
-      $('sub').textContent = '';
-      var b = $('btn'); b.hidden = true; $('again').hidden = false;
-      setStatus(parts ? '저장 완료 (' + fmt(duration) + '). 이 창은 닫아도 돼요. 몇 분 뒤 회의록이 올라와요.' : '녹음된 내용이 없어요.', !!parts);
     });
   }
 
@@ -319,6 +432,87 @@
       })();
     });
   }
+
+  // ---- 지난 녹음 복구: 폰·컴퓨터가 꺼지거나 탭이 닫혀서 못 올린 조각이 기기에 남아 있으면 같은 세션(base)에 이어서 올리고 종료 처리한다.
+  var recovering = {};
+  var recMsgs = {};
+  function showRecover() {
+    var keys = Object.keys(recMsgs), el = $('recover');
+    if (!keys.length) { el.hidden = true; return; }
+    el.textContent = keys.map(function (k) { return recMsgs[k]; }).join(' ');
+    el.hidden = false;
+  }
+  function persist(fn, onFail) { // 성공할 때까지 계속(15초 간격). 키 오류는 그만둔다.
+    return new Promise(function (resolve, reject) {
+      (function round() {
+        withRetry(fn).then(resolve, function (e) {
+          if (e && e.fatal) return reject(e);
+          if (onFail) onFail(e);
+          sleep(RETRY_IDLE_MS).then(round);
+        });
+      })();
+    });
+  }
+  function recoverOne(base) {
+    if (recovering[base] || (S.sess && S.sess.base === base)) return Promise.resolve();
+    recovering[base] = true;
+    return withFreeSession(base, function () {
+      if (S.sess && S.sess.base === base) return;
+      return idbGetSession(base).then(function (rec) {
+        if (!rec || rec.team !== TEAM) return;
+        if (!HAS_LOCKS && Date.now() - (rec.at || 0) < 40000) return; // 락이 없는 브라우저: 다른 탭이 방금까지 쓰던 세션은 건드리지 않는다
+        return idbSlices(base).then(function (sl) {
+          sl = sl || [];
+          var by = {};
+          sl.forEach(function (r) { (by[r.n] = by[r.n] || []).push(r); });
+          var nums = Object.keys(by).map(Number).sort(function (a, b) { return a - b; });
+          var secs = sl.length * SLICE_MS / 1000;
+          if (!nums.length && !rec.maxPart) { return idbDelSession(base); } // 시작만 하고 아무것도 못 받은 세션
+          recMsgs[base] = secs ? '지난 녹음 ' + secs + '초 분량 복구해서 저장 중입니다. 이 화면을 닫지 말고 잠시 기다려 주세요.' : '지난 녹음을 마무리하는 중입니다.';
+          showRecover();
+          var chain = Promise.resolve();
+          nums.forEach(function (n) {
+            chain = chain.then(function () {
+              var arr = by[n].sort(function (a, b) { return a.seq - b.seq; });
+              var blob = new Blob(arr.map(function (r) { return r.blob; }), { type: rec.mime });
+              if (!blob.size) return idbDelPart(base, n);
+              return blobToB64(blob).then(function (b64) {
+                return persist(function () { return post({ action: 'part', base: base, n: n, ext: rec.ext, b64: b64, size: blob.size }); });
+              }).then(function () { return idbDelPart(base, n); });
+            });
+          });
+          return chain.then(function () {
+            if (rec.finishSent) return;
+            var parts = Math.max(rec.maxPart || 0, nums.length ? nums[nums.length - 1] : 0);
+            var dur = rec.ended ? rec.durationSec : (rec.recSec || 0);
+            return persist(function () {
+              return post({ action: 'finish', base: base, meta: { parts: parts, ext: rec.ext, mime: rec.mime, startedAt: rec.startedAt, durationSec: dur, interrupted: rec.ended ? !!rec.interrupted : true, ua: navigator.userAgent } });
+            });
+          }).then(function () {
+            return idbDelSession(base);
+          }).then(function () {
+            recMsgs[base] = secs ? '지난 녹음 ' + secs + '초 분량을 복구해서 저장했어요. 몇 분 뒤 회의록이 올라와요.' : '지난 녹음을 저장했어요.';
+            showRecover();
+            setTimeout(function () { delete recMsgs[base]; showRecover(); }, 20000);
+          });
+        });
+      });
+    }).catch(function () {
+      delete recMsgs[base]; showRecover();
+    }).then(function () { delete recovering[base]; });
+  }
+  function recoverAll() {
+    return idbAllSessions().then(function (list) {
+      var chain = Promise.resolve();
+      (list || []).forEach(function (r) {
+        if (r.team === TEAM) chain = chain.then(function () { return recoverOne(r.base); });
+      });
+      return chain;
+    });
+  }
+  recoverAll();
+  setInterval(recoverAll, 10000);
+  window.addEventListener('online', function () { recoverAll(); });
 
   $('btn').addEventListener('click', function () {
     if (S.state === 'idle') startRecording();
